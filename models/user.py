@@ -40,9 +40,17 @@ class User(UserMixin, db.Model):
         return check_password_hash(self.password_hash, password)
     
     def get_team(self):
-        """Get user's team"""
+        """Get the team this user plays for.
+
+        Returns None in individual mode (teams disabled) even if a team_id is
+        still stored, so progress, hints, submissions and scoring all treat the
+        user as an individual.
+        """
         from models.team import Team
-        return Team.query.get(self.team_id) if self.team_id else None
+        from utils.participation import teams_enabled
+        if not self.team_id or not teams_enabled():
+            return None
+        return Team.query.get(self.team_id)
     
     def get_score(self):
         """Calculate user's total score dynamically (solves - hint costs)
@@ -50,19 +58,28 @@ class User(UserMixin, db.Model):
         For dynamic challenges: Recalculates based on current challenge value
         For static challenges: Uses stored points_earned
         """
-        if self.team_id:
+        from utils.participation import teams_enabled
+        if teams_enabled() and self.team_id:
             team = self.get_team()
             return team.get_score() if team else 0
         else:
-            # Sum solve points (recalculated for dynamic challenges)
-            solve_points = sum([solve.get_current_points() for solve in self.solves])
-            
-            # Subtract hint costs
+            # Individual: one solve per challenge (a user who changed teams can
+            # hold several rows for the same challenge), plus manual adjustments.
+            seen, solve_points = set(), 0
+            for solve in self.solves:
+                if solve.challenge_id is not None:
+                    if solve.challenge_id in seen:
+                        continue
+                    seen.add(solve.challenge_id)
+                solve_points += solve.get_current_points()
+
+            # Subtract hint costs. In individual mode every hint this user
+            # unlocked is charged to them (matching Hint.is_unlocked_by_user).
             from models.hint import HintUnlock
-            hint_costs = db.session.query(db.func.sum(HintUnlock.cost_paid)).filter(
-                HintUnlock.user_id == self.id,
-                HintUnlock.team_id == None
-            ).scalar() or 0
+            hint_query = db.session.query(db.func.sum(HintUnlock.cost_paid)).filter(HintUnlock.user_id == self.id)
+            if teams_enabled():
+                hint_query = hint_query.filter(HintUnlock.team_id.is_(None))
+            hint_costs = hint_query.scalar() or 0
             
             # Convert Decimal to int for JSON serialization
             total = int(solve_points) - int(hint_costs)
@@ -70,7 +87,9 @@ class User(UserMixin, db.Model):
     
     def get_solves_count(self):
         """Get number of challenges solved (excludes manual adjustments)"""
-        return self.solves.filter(db.text('challenge_id IS NOT NULL')).count()
+        from models.submission import Solve
+        return db.session.query(db.func.count(db.distinct(Solve.challenge_id))).filter(
+            Solve.user_id == self.id, Solve.challenge_id.isnot(None)).scalar() or 0
     
     def has_solved(self, challenge_id):
         """Check if user has solved a challenge"""

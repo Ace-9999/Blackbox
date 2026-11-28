@@ -2,8 +2,19 @@ import hmac
 import hashlib
 import os
 
+_PLACEHOLDERS = {"", "change-me-in-env", "change-this-in-env", "change-this-to-a-long-random-secret"}
+
+
 def _master_secret() -> bytes:
-    return os.environ.get("FLAG_HMAC_SECRET", "change-me-in-env").encode()
+    secret = os.environ.get("FLAG_HMAC_SECRET", "")
+    if secret in _PLACEHOLDERS:
+        # A known secret lets anyone compute other teams' dynamic flags.
+        if os.environ.get("FLASK_ENV", "development") == "production":
+            raise RuntimeError("FLAG_HMAC_SECRET is missing or a placeholder; refusing to sign dynamic flags")
+        import logging
+        logging.getLogger(__name__).warning("FLAG_HMAC_SECRET is unset/placeholder; dynamic flags are predictable (dev only)")
+        secret = secret or "change-me-in-env"
+    return secret.encode()
 
 def _challenge_key(challenge_id: int) -> bytes:
     """Derive a unique key per challenge via HKDF-lite (HMAC-based)."""

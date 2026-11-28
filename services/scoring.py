@@ -34,7 +34,7 @@ class ScoringService:
         from models.settings import Settings
         
         if decay_function is None:
-            decay_function = Settings.get('decay_function', 'string')
+            decay_function = Settings.get('decay_function', type='string')
         if not decay_function:
             decay_function = current_app.config.get('DECAY_FUNCTION', 'logarithmic')
         
@@ -78,18 +78,30 @@ class ScoringService:
         challenges = {c.id: c for c in Challenge.query.all()}
         solves = db.session.query(Solve.user_id, Solve.team_id, Solve.challenge_id,
                                   Solve.points_earned, Solve.is_first_blood, Solve.solved_at).all()
-        counts = defaultdict(int)
+        from utils.participation import teams_enabled
+        # Dynamic value counts the same entrants that are ranked: distinct teams
+        # when teams are enabled (solo solves excluded), distinct users otherwise.
+        # Use the competition mode, not ``team_based``, so every view agrees.
+        team_mode = teams_enabled()
+        owners = defaultdict(set)
         for solve in solves:
-            if solve.challenge_id is not None:
-                counts[solve.challenge_id] += 1
-        decay = Settings.get('decay_function', 'string')
+            if solve.challenge_id is None:
+                continue
+            owner = solve.team_id if team_mode else solve.user_id
+            if owner is not None:
+                owners[solve.challenge_id].add(owner)
+        counts = {cid: len(ids) for cid, ids in owners.items()}
+        decay = Settings.get('decay_function', type='string')
         bonus = Settings.get('first_blood_bonus', 0, type='int')
-        values = {cid: ScoringService.calculate_dynamic_points(c, counts[cid], decay)
+        values = {cid: ScoringService.calculate_dynamic_points(c, counts.get(cid, 0), decay)
                   for cid, c in challenges.items() if c.is_dynamic}
         team_scores, user_scores = defaultdict(int), defaultdict(int)
         team_counts, user_counts = defaultdict(int), defaultdict(int)
         team_last, user_last = {}, {}
         team_first, user_first = defaultdict(int), defaultdict(int)
+        # A user who changed teams can hold several solves for one challenge;
+        # count each (owner, challenge) once.
+        seen_team, seen_user = set(), set()
         for solve in solves:
             if solve.challenge_id is not None and solve.is_first_blood:
                 team_first[solve.team_id] += 1
@@ -97,12 +109,16 @@ class ScoringService:
             points = values.get(solve.challenge_id, solve.points_earned)
             if solve.challenge_id in values and solve.is_first_blood:
                 points += bonus
-            for owner, scores, totals, latest in (
-                (solve.team_id, team_scores, team_counts, team_last),
-                (solve.user_id, user_scores, user_counts, user_last),
+            for owner, scores, totals, latest, seen in (
+                (solve.team_id, team_scores, team_counts, team_last, seen_team),
+                (solve.user_id, user_scores, user_counts, user_last, seen_user),
             ):
                 if owner is None:
                     continue
+                if solve.challenge_id is not None:
+                    if (owner, solve.challenge_id) in seen:
+                        continue
+                    seen.add((owner, solve.challenge_id))
                 scores[owner] += points
                 totals[owner] += int(solve.challenge_id is not None)
                 if solve.solved_at and (owner not in latest or solve.solved_at > latest[owner]):
@@ -113,7 +129,9 @@ class ScoringService:
         ).group_by(HintUnlock.user_id, HintUnlock.team_id):
             if team_id is not None:
                 team_scores[team_id] -= int(cost)
-            else:
+            # Individual mode charges every hint to the user who unlocked it;
+            # with teams enabled only solo hints are charged to the user.
+            if team_id is None or not team_mode:
                 user_scores[user_id] -= int(cost)
         scoreboard = []
         if team_based:
@@ -124,13 +142,17 @@ class ScoringService:
                                        score=team_scores[entrant.id], solves=team_counts[entrant.id],
                                        last_solve=last.isoformat() if last else None))
         else:
-            # Preserve existing behaviour: team members inherit their team's score,
-            # but their solve count and tie-break timestamp remain individual.
+            # Individual mode: a stored team_id is ignored, every user is ranked
+            # on their own solves. (With teams enabled, team members inherit
+            # their team's score, matching User.get_score.)
             team_ids = {row.id for row in db.session.query(Team.id)}
             entrants = db.session.query(User.id, User.username, User.full_name, User.team_id).filter(User.is_active.is_(True)).all()
             for entrant in entrants:
                 last = user_last.get(entrant.id)
-                score = (team_scores[entrant.team_id] if entrant.team_id in team_ids else 0) if entrant.team_id else user_scores[entrant.id]
+                if team_mode and entrant.team_id:
+                    score = team_scores[entrant.team_id] if entrant.team_id in team_ids else 0
+                else:
+                    score = user_scores[entrant.id]
                 scoreboard.append(dict(id=entrant.id, name=entrant.username, affiliation=entrant.full_name or '',
                                        score=score, solves=user_counts[entrant.id],
                                        last_solve=last.isoformat() if last else None))

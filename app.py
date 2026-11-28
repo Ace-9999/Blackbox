@@ -32,6 +32,15 @@ def create_app(config_name=None):
     
     app = Flask(__name__, static_folder=static_folder, static_url_path='/static')
     app.config.from_object(config[config_name])
+
+    if config_name == 'production':
+        # Refuse to start with a missing or placeholder signing key: it would
+        # make session cookies and email/password-reset tokens forgeable.
+        from config import INSECURE_SECRETS
+        if app.config.get('SECRET_KEY') in INSECURE_SECRETS or len(app.config.get('SECRET_KEY') or '') < 16:
+            raise RuntimeError('SECRET_KEY is missing or a placeholder; set a long random SECRET_KEY for production.')
+        if os.getenv('FLAG_HMAC_SECRET', '') in INSECURE_SECRETS:
+            raise RuntimeError('FLAG_HMAC_SECRET is missing or a placeholder; set a long random value for production.')
     
     # Set custom JSON provider
     app.json = DecimalJSONProvider(app)

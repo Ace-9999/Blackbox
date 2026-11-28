@@ -1091,8 +1091,10 @@ def update_event_config():
         teams_enabled = 'teams_enabled' in request.form
         Settings.set('teams_enabled', teams_enabled, 'bool', 'Enable teams feature (for solo competitions)')
         
-        team_mode = 'team_mode' in request.form
-        Settings.set('team_mode', team_mode, 'bool', 'Enable team-based CTF mode')
+        # Single source of truth for the team requirement: the same key that
+        # challenge access and flag submission enforce.
+        require_team = 'require_team_for_challenges' in request.form
+        Settings.set('require_team_for_challenges', require_team, 'bool', 'Require teams to solve challenges')
         
         # Update scoreboard visibility
         scoreboard_visible = 'scoreboard_visible' in request.form
@@ -1259,6 +1261,7 @@ def update_system_settings():
         
         # Update timezone
         timezone = request.form.get('timezone', 'UTC')
+        old_timezone = Settings.get('timezone', 'UTC')
         Settings.set('timezone', timezone, 'string', 'Platform timezone')
         
         # Update backup frequency
@@ -1270,8 +1273,8 @@ def update_system_settings():
         if backup_frequency == 'disabled':
             Settings.set('last_auto_backup', None, 'datetime', 'Last automatic backup timestamp')
         
-        # Reschedule backups if frequency changed
-        if backup_frequency != old_frequency and backup_scheduler is not None:
+        # Reschedule backups if frequency or timezone changed (jobs run in the event timezone)
+        if (backup_frequency != old_frequency or timezone != old_timezone) and backup_scheduler is not None:
             backup_scheduler.reschedule()
         
         flash('System settings updated successfully!', 'success')
@@ -1523,6 +1526,12 @@ def add_prerequisite():
     if not challenge_id or not prerequisite_challenge_id:
         return jsonify({'success': False, 'message': 'Both challenge and prerequisite are required'}), 400
     
+    try:
+        challenge_id = int(challenge_id)
+        prerequisite_challenge_id = int(prerequisite_challenge_id)
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'message': 'Invalid challenge id'}), 400
+
     # Check if same challenge
     if challenge_id == prerequisite_challenge_id:
         return jsonify({'success': False, 'message': 'A challenge cannot be a prerequisite of itself'}), 400
@@ -1543,7 +1552,25 @@ def add_prerequisite():
     if existing:
         return jsonify({'success': False, 'message': 'This prerequisite already exists'}), 400
     
-    # TODO: Check for circular dependencies
+    # Reject circular dependencies: adding "challenge requires prereq" closes a
+    # cycle if prereq already (transitively) requires challenge, which would
+    # leave every challenge in the cycle permanently locked.
+    requires = {}
+    for row_challenge, row_prereq in db.session.query(
+            ChallengePrerequisite.challenge_id, ChallengePrerequisite.prerequisite_challenge_id):
+        requires.setdefault(row_challenge, set()).add(row_prereq)
+    stack, visited = [prerequisite_challenge_id], set()
+    while stack:
+        node = stack.pop()
+        if node == challenge_id:
+            return jsonify({
+                'success': False,
+                'message': f'Circular prerequisite: "{prereq_challenge.name}" already depends on "{challenge.name}"'
+            }), 400
+        if node in visited:
+            continue
+        visited.add(node)
+        stack.extend(requires.get(node, ()))
     
     # Create prerequisite
     new_prereq = ChallengePrerequisite(
@@ -2009,24 +2036,10 @@ def create_backup():
             rows = cursor.fetchall()
             
             if rows:
-                cursor.execute(f"DESCRIBE `{table}`")
-                columns = [col[0] for col in cursor.fetchall()]
-                
+                from services.backup_sql import insert_statement
+                columns = [col[0] for col in cursor.description]
                 for row in rows:
-                    values = []
-                    for value in row:
-                        if value is None:
-                            values.append('NULL')
-                        elif isinstance(value, (int, float)):
-                            values.append(str(value))
-                        elif isinstance(value, datetime):
-                            values.append(f"'{value.isoformat()}'")
-                        else:
-                            # Escape single quotes
-                            escaped = str(value).replace("'", "''")
-                            values.append(f"'{escaped}'")
-                    
-                    sql_dump.append(f"INSERT INTO `{table}` VALUES ({', '.join(values)});")
+                    sql_dump.append(insert_statement(table, columns, row))
         
         sql_dump.append("SET FOREIGN_KEY_CHECKS=1;")
         
@@ -2162,37 +2175,12 @@ def restore_backup():
         with gzip.open(backup_file, 'rt', encoding='utf-8') as f:
             sql_content = f.read()
         
-        # Parse SQL to extract only INSERT statements (skip DROP/CREATE)
-        # We only want to restore DATA, not recreate table structures
-        statements = []
-        current_statement = []
-        
-        for line in sql_content.split('\n'):
-            line = line.strip()
-            
-            # Skip comments and empty lines
-            if line.startswith('--') or not line:
-                continue
-            
-            # Skip DROP TABLE and CREATE TABLE statements
-            # We only want INSERT statements (data restoration)
-            if line.upper().startswith('DROP TABLE') or line.upper().startswith('CREATE TABLE'):
-                continue
-            
-            current_statement.append(line)
-            
-            # Check if statement is complete (ends with semicolon)
-            if line.endswith(';'):
-                full_statement = ' '.join(current_statement).strip()
-                if full_statement:
-                    statements.append(full_statement)
-                current_statement = []
-        
-        # Add any remaining statement
-        if current_statement:
-            full_statement = ' '.join(current_statement).strip()
-            if full_statement and full_statement.endswith(';'):
-                statements.append(full_statement)
+        # Parse SQL into statements with a quote-aware splitter (a ';' or
+        # newline inside a value never ends a statement), then keep only the
+        # data statements: tables are cleared and refilled, not recreated.
+        from services.backup_sql import split_sql_statements
+        statements = [stmt for stmt in split_sql_statements(sql_content)
+                      if stmt.upper().startswith(('INSERT ', 'SET '))]
         
         # Get list of tables to clear
         cursor.execute("SHOW TABLES")

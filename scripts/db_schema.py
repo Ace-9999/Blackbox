@@ -103,6 +103,8 @@ def ensure_docker_schema():
             except Exception as exc:
                 logger.debug("audit schema: ALTER TABLE skipped (%s)", exc)
 
+    migrate_solve_constraints()
+
     # Ensure a default DockerSettings row exists and fill any missing defaults
     cfg = DockerSettings.query.first()
     if not cfg:
@@ -150,3 +152,31 @@ def ensure_docker_schema():
         if changed:
             db.session.commit()
 
+
+
+def migrate_solve_constraints():
+    """Replace the per-user solve constraint with a per-(user, team) one.
+
+    The old UNIQUE(user_id, challenge_id) blocked a user who changed teams from
+    solving for their new team. Idempotent: each step is skipped if done.
+    """
+    from sqlalchemy import inspect
+    try:
+        names = {uc['name'] for uc in inspect(db.engine).get_unique_constraints('solves')}
+        names |= {ix['name'] for ix in inspect(db.engine).get_indexes('solves') if ix.get('unique')}
+    except Exception as exc:
+        logger.warning("solve constraint migration skipped (%s)", exc)
+        return
+    steps = []
+    if 'unique_user_team_challenge' not in names:
+        steps.append("CREATE UNIQUE INDEX unique_user_team_challenge ON solves (user_id, team_id, challenge_id)")
+    if 'unique_user_challenge' in names:
+        steps.append("ALTER TABLE solves DROP INDEX unique_user_challenge")
+    with db.engine.connect() as conn:
+        for stmt in steps:
+            try:
+                conn.execute(text(stmt))
+                conn.commit()
+                logger.info("solve constraint migration: %s", stmt)
+            except Exception as exc:
+                logger.warning("solve constraint migration step failed (%s): %s", stmt, exc)

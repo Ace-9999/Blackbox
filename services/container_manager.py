@@ -269,7 +269,7 @@ class ContainerOrchestrator:
                     name=container_name,
                     detach=True,
                     ports={target_port: port},  # Map the image's exposed port to the host port
-                    network='ctf_challenges',  # Connect to challenge network
+                    network=self._ensure_challenge_network(),  # Isolated challenge network (no ICC)
                     environment=env_vars,
                     labels={
                         'ctf.challenge_id': str(challenge_id),
@@ -585,6 +585,39 @@ class ContainerOrchestrator:
         except Exception as e:
             current_app.logger.error(f"Cleanup error: {e}", exc_info=True)
     
+    CHALLENGE_NETWORK = 'ctf_challenges'
+
+    def _ensure_challenge_network(self):
+        """Make sure challenge instances get an isolated bridge network.
+
+        Inter-container communication is disabled (enable_icc=false), so one
+        instance cannot reach another over the bridge; the app is not attached
+        to this network. Players still reach instances through published host
+        ports. An existing network created with ICC on is recreated when no
+        containers are attached; otherwise a warning is logged.
+        """
+        name = self.CHALLENGE_NETWORK
+        options = {'com.docker.network.bridge.enable_icc': 'false'}
+        try:
+            networks = self.docker_client.networks.list(names=[name])
+            network = next((n for n in networks if n.name == name), None)
+            if network is not None:
+                network.reload()
+                current = (network.attrs.get('Options') or {}).get('com.docker.network.bridge.enable_icc')
+                if current == 'false':
+                    return name
+                if network.attrs.get('Containers'):
+                    current_app.logger.warning(
+                        f"Docker network {name} allows inter-container traffic; it will be recreated "
+                        "isolated once no containers are attached")
+                    return name
+                network.remove()
+            self.docker_client.networks.create(name, driver='bridge', options=options,
+                                               labels={'ctf.managed': 'true'})
+        except Exception as e:
+            current_app.logger.error(f"Could not ensure isolated challenge network {name}: {e}")
+        return name
+
     def _get_docker_host(self):
         """Get Docker host IP"""
         settings = DockerSettings.get_config()
@@ -839,7 +872,7 @@ class ContainerOrchestrator:
             for image in images:
                 for tag in image.tags:
                     # Check if allowed
-                    if allowed_repos and not any(tag.startswith(repo) for repo in allowed_repos):
+                    if allowed_repos and not any(DockerSettings.image_matches(tag, repo) for repo in allowed_repos):
                         continue
                     
                     result.append({

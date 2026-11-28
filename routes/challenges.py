@@ -301,49 +301,34 @@ def view_challenge(challenge_id):
     
     challenge_data['unlocked_paths'] = unlocked_paths
     
-    # Get list of solvers (users/teams who solved this challenge)
+    # Get list of solvers. Uses the same mode as the scoreboard (teams_enabled)
+    # and, during a scoreboard freeze, only solves made before the freeze so
+    # players cannot learn post-freeze solves from challenge pages.
+    from utils.participation import teams_enabled as _teams_enabled, counted_solves
+    from services.standings import frozen_snapshot
+    team_mode = _teams_enabled()
+    solve_query = counted_solves(Solve.query.filter(Solve.challenge_id == challenge_id), team_mode)
+    snapshot = frozen_snapshot()
+    if snapshot and not current_user.is_admin:
+        frozen_at = datetime.fromisoformat(snapshot['at'].rstrip('Z'))
+        solve_query = solve_query.filter(Solve.solved_at <= frozen_at)
+
     solvers = []
-    from models.settings import Settings
-    teams_enabled = Settings.get('teams_enabled', True)
-    team_mode = Settings.get('team_mode', False)
-    
-    if team_mode:
-        # Team mode: show teams that solved
-        team_solves = Solve.query.filter(
-            Solve.challenge_id == challenge_id,
-            Solve.team_id.isnot(None)
-        ).order_by(Solve.solved_at).all()
-        
-        seen_teams = set()
-        for solve in team_solves:
-            if solve.team_id and solve.team_id not in seen_teams:
-                seen_teams.add(solve.team_id)
-                from models.team import Team
-                team_obj = Team.query.get(solve.team_id)
-                if team_obj:
-                    solvers.append({
-                        'name': team_obj.name,
-                        'is_team': True,
-                        'solved_at': solve.solved_at
-                    })
-    else:
-        # Solo mode: show users that solved
-        user_solves = Solve.query.filter(
-            Solve.challenge_id == challenge_id,
-            Solve.user_id.isnot(None)
-        ).order_by(Solve.solved_at).all()
-        
-        seen_users = set()
-        for solve in user_solves:
-            if solve.user_id and solve.user_id not in seen_users:
-                seen_users.add(solve.user_id)
-                user_obj = User.query.get(solve.user_id)
-                if user_obj:
-                    solvers.append({
-                        'name': user_obj.username,
-                        'is_team': False,
-                        'solved_at': solve.solved_at
-                    })
+    seen = set()
+    for solve in solve_query.order_by(Solve.solved_at).all():
+        owner_id = solve.team_id if team_mode else solve.user_id
+        if owner_id is None or owner_id in seen:
+            continue
+        seen.add(owner_id)
+        if team_mode:
+            from models.team import Team
+            owner = Team.query.get(owner_id)
+            name = owner.name if owner else None
+        else:
+            owner = User.query.get(owner_id)
+            name = owner.username if owner else None
+        if name:
+            solvers.append({'name': name, 'is_team': team_mode, 'solved_at': solve.solved_at})
     
     challenge_data['solvers'] = solvers
     challenge_data['solver_count'] = len(solvers)
@@ -855,11 +840,13 @@ def submit_flag(challenge_id):
         # submit_flag(). Both the already_solved check and this first-blood check
         # are serialized under that single lock — no separate lock needed here.
         
-        existing_solves = Solve.query.filter_by(challenge_id=challenge_id).filter(
-            Solve.challenge_id != None  # Exclude manual adjustments
-        ).count()
+        # First blood goes to the first *ranked* entrant: with teams enabled a
+        # solo solve neither takes nor blocks first blood (it is not ranked).
+        from utils.participation import teams_enabled as _teams_enabled, counted_solves
+        team_mode = _teams_enabled()
+        existing_solves = counted_solves(Solve.query.filter(Solve.challenge_id == challenge_id), team_mode).count()
         
-        if existing_solves == 0:
+        if existing_solves == 0 and (team_id or not team_mode):
             is_first_blood = True
             if first_blood_bonus > 0:
                 points += first_blood_bonus
